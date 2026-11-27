@@ -190,6 +190,58 @@ pub extern "C" fn ipc_server_client_count() -> u64 {
         .unwrap_or(0)
 }
 
+/// 获取当前存活客户端 id 列表（读线程尚未发现连接关闭的）
+///
+/// - `out_count`：输出参数，写入返回数组的长度，不允许为 null
+///
+/// 返回：
+/// - 非 null：id 数组（升序），长度由 `*out_count` 给出，需用
+///   [`crate::util::ipc_free_client_id_list`] 释放
+/// - null：没有存活客户端 / `out_count` 为 null / 服务端未运行或出错，
+///   此时 `*out_count` 为 0
+///
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ipc_alive_client_ids(out_count: *mut u64) -> *mut u64 {
+    if out_count.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    // 先按失败处理，成功拿到列表后再写真实长度
+    unsafe {
+        std::ptr::write(out_count, 0);
+    }
+
+    let guard = match SERVER.lock() {
+        Ok(g) => g,
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    let Some(state) = guard.as_ref() else {
+        return std::ptr::null_mut();
+    };
+
+    let mut ids: Vec<u64> = state
+        .clients
+        .iter()
+        .filter(|(_, conn)| !conn.shared.is_closed())
+        .map(|(&id, _)| id)
+        .collect();
+
+    if ids.is_empty() {
+        return std::ptr::null_mut();
+    }
+
+    ids.sort_unstable();
+
+    let len = ids.len() as u64;
+    let ptr = Box::into_raw(ids.into_boxed_slice()) as *mut u64;
+    unsafe {
+        std::ptr::write(out_count, len);
+    }
+    ptr
+}
+
 /// 列出当前客户端 id
 /// out_ids: 调用方数组；max_count: 容量；返回实际写入数量
 #[unsafe(no_mangle)]

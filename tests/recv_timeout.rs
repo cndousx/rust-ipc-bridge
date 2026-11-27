@@ -1,6 +1,7 @@
 use ipc_bridge::{
-    ipc_client_close, ipc_client_connect, ipc_client_recv, ipc_client_send, ipc_free_string,
-    ipc_server_client_count, ipc_server_recv, ipc_server_send, ipc_server_start, ipc_server_stop,
+    ipc_alive_client_ids, ipc_client_close, ipc_client_connect, ipc_client_recv, ipc_client_send,
+    ipc_free_client_id_list, ipc_free_string, ipc_server_client_count, ipc_server_recv,
+    ipc_server_send, ipc_server_start, ipc_server_stop,
 };
 use std::ffi::{CStr, CString};
 use std::sync::mpsc;
@@ -17,6 +18,18 @@ fn take(ptr: *mut std::os::raw::c_char) -> Option<String> {
     let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
     ipc_free_string(ptr);
     Some(s)
+}
+
+/// 取存活客户端 id 列表（封装新 API，负责释放内存）
+fn alive_ids() -> Vec<u64> {
+    let mut count = 0u64;
+    let ptr = ipc_alive_client_ids(&mut count);
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    let ids = unsafe { std::slice::from_raw_parts(ptr, count as usize) }.to_vec();
+    ipc_free_client_id_list(ptr, count);
+    ids
 }
 
 fn wait_for_client_count(expected: u64) {
@@ -39,6 +52,7 @@ fn recv_timeout_behaviour() {
     let handle = ipc_client_connect(name.as_ptr());
     assert_ne!(handle, 0);
     wait_for_client_count(1);
+    assert_eq!(alive_ids(), vec![1], "新连接应出现在存活列表");
 
     // 1. 超时：没有数据时应在 ~200ms 后返回 null
     let start = Instant::now();
@@ -136,6 +150,13 @@ fn recv_timeout_behaviour() {
         "close 本身太慢: {close_elapsed:?}"
     );
     blocked.join().unwrap();
+
+    // 7.1 已关闭的连接不应再出现在存活列表里（client_count 仍会算上它）
+    assert!(
+        alive_ids().is_empty(),
+        "已关闭的客户端不应出现在存活列表: {:?}",
+        alive_ids()
+    );
 
     // 8. 对端关闭后，阻塞 recv 立即返回 null
     let start = Instant::now();

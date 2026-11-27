@@ -6,6 +6,19 @@
 
 2. 测试脚本里使用的是相对路径，要`cd`到`python`文件夹执行测试脚本:`uv run same_process.py`
 
+## 存活客户端列表
+
+```c
+uint64_t count = 0;
+uint64_t *ids = ipc_alive_client_ids(&count);
+// ids 非 NULL 时：ids[0..count) 为存活客户端 id（升序）
+ipc_free_client_id_list(ids, count);
+```
+
+- 只返回读线程尚未检测到关闭的连接；对端已断开但读线程还没标记的连接不会出现。
+- 没有存活客户端、服务端未启动或参数为 `NULL` 时返回 `NULL`，同时 `count` 置 0。
+- 返回的数组由库分配，必须用 `ipc_free_client_id_list` 释放（不是 `ipc_free_string`）。
+
 ## 接收超时
 
 `ipc_server_recv(client_id, timeout_ms)` / `ipc_client_recv(handle, timeout_ms)` ：

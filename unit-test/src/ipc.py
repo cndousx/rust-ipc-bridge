@@ -40,6 +40,13 @@ def load_lib():
         lib.ipc_server_client_count.argtypes = []
         lib.ipc_server_client_count.restype = ctypes.c_uint64
 
+        lib.ipc_alive_client_ids.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+        lib.ipc_alive_client_ids.restype = ctypes.POINTER(ctypes.c_uint64)
+
+        lib.ipc_free_client_id_list.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint64]
+        lib.ipc_free_client_id_list.restype = None
+
         lib.ipc_free_string.argtypes = [ctypes.c_void_p]
         lib.ipc_free_string.restype = None
 
@@ -63,3 +70,17 @@ def load_lib():
     except OSError as e:
         print(f"加载 DLL 失败: {e}")
         sys.exit(1)
+
+
+def get_alive_clients(lib):
+    """返回当前存活客户端 id 列表；没有存活客户端或出错时返回空列表。"""
+    count = ctypes.c_uint64(0)
+    ids_ptr = lib.ipc_alive_client_ids(ctypes.byref(count))
+    if not ids_ptr:
+        return []
+    try:
+        # ids_ptr 是 POINTER(c_uint64)，可以直接下标访问
+        return [ids_ptr[i] for i in range(count.value)]
+    finally:
+        # 必须用 ipc_free_client_id_list 释放，且长度要和拿到的 count 一致
+        lib.ipc_free_client_id_list(ids_ptr, count.value)

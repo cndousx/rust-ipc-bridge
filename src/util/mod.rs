@@ -2,12 +2,28 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
 /// 释放 C 字符串
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_free_string(s: *mut c_char) {
     if !s.is_null() {
         unsafe {
             let _ = CString::from_raw(s);
         }
+    }
+}
+
+/// 释放 [`crate::ipc::server::ipc_alive_client_ids`] 返回的 id 数组
+///
+/// - `ids`：数组指针，可为 null（直接返回）
+/// - `count`：数组长度，必须与获取时 `out_count` 的值一致
+#[unsafe(no_mangle)]
+pub extern "C" fn ipc_free_client_id_list(ids: *mut u64, count: u64) {
+    if ids.is_null() {
+        return;
+    }
+    unsafe {
+        let slice = std::ptr::slice_from_raw_parts_mut(ids, count as usize);
+        drop(Box::from_raw(slice));
     }
 }
 
