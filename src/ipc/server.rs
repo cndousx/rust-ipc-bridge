@@ -1,4 +1,4 @@
-use crate::ipc::frame::{PollResult, poll_frame, recv_with_timeout, write_frame};
+use crate::ipc::frame::{recv_frame, write_frame};
 use crate::ipc::ns::make_name;
 use crate::ipc::state::{ClientConn, SERVER, SERVER_NEXT_ID, SERVER_RUNNING, ServerState};
 use crate::util::{from_c_str, to_c_string};
@@ -6,6 +6,7 @@ use interprocess::local_socket::{ListenerNonblockingMode, ListenerOptions, prelu
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::raw::{c_char, c_int};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -50,16 +51,18 @@ pub extern "C" fn ipc_server_start(name: *const c_char) -> c_int {
                         continue;
                     }
 
+                    let conn = match ClientConn::new(stream) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("[ipc_lib] 拆分读写句柄失败: {e}");
+                            continue;
+                        }
+                    };
+
                     let id = SERVER_NEXT_ID.fetch_add(1, Ordering::SeqCst);
                     if let Ok(mut guard) = SERVER.lock() {
                         if let Some(state) = guard.as_mut() {
-                            state.clients.insert(
-                                id,
-                                ClientConn {
-                                    stream,
-                                    recv_buf: Vec::new(),
-                                },
-                            );
+                            state.clients.insert(id, Arc::new(conn));
                             println!("[ipc_lib] 新客户端连接, id={}", id);
                         }
                     }
@@ -93,8 +96,13 @@ pub extern "C" fn ipc_server_stop() -> c_int {
         return -3;
     }
 
-    let mut guard = SERVER.lock().unwrap();
-    if let Some(mut state) = guard.take() {
+    // 先把状态取出来再 join，避免拿着锁等监听线程（监听线程也可能要拿这把锁）
+    let taken = {
+        let mut guard = SERVER.lock().unwrap();
+        guard.take()
+    };
+
+    if let Some(mut state) = taken {
         state.clients.clear();
         if let Some(handle) = state.listener_thread.take() {
             let _ = handle.join();
@@ -112,22 +120,29 @@ pub extern "C" fn ipc_server_send(client_id: u64, data: *const c_char) -> c_int 
         None => return -2,
     };
 
-    let mut guard = match SERVER.lock() {
-        Ok(g) => g,
+    let conn = {
+        let guard = match SERVER.lock() {
+            Ok(g) => g,
+            Err(_) => return -1,
+        };
+
+        let state = match guard.as_ref() {
+            Some(s) => s,
+            None => return -3,
+        };
+
+        match state.clients.get(&client_id) {
+            Some(c) => c.clone(),
+            None => return -3,
+        }
+    };
+
+    let mut stream = match conn.writer.lock() {
+        Ok(s) => s,
         Err(_) => return -1,
     };
 
-    let state = match guard.as_mut() {
-        Some(s) => s,
-        None => return -3,
-    };
-
-    let conn = match state.clients.get_mut(&client_id) {
-        Some(c) => c,
-        None => return -3,
-    };
-
-    match write_frame(&mut conn.stream, msg.as_bytes()) {
+    match write_frame(&mut *stream, msg.as_bytes()) {
         Ok(_) => 0,
         Err(_) => -1,
     }
@@ -135,34 +150,40 @@ pub extern "C" fn ipc_server_send(client_id: u64, data: *const c_char) -> c_int 
 
 /// 接收指定客户端的一帧
 ///
-/// - `timeout_ms == 0`：阻塞读取，直到收到一帧
+/// - `timeout_ms == 0`：阻塞读取，直到收到一帧（系统级阻塞，不占 CPU）
 /// - `timeout_ms > 0`：最多等待 `timeout_ms` 毫秒，期间收到完整一帧则立即返回
 ///
 /// 返回：
 /// - 非 null：完整消息，需 ipc_free_string 释放
-/// - null：等待超时 / 半包且超时 / 客户端不存在 / 出错
+/// - null：等待超时 / 对端关闭 / 客户端不存在 / 出错
+///
+/// 注意：阻塞期间如果其它线程 stop 了服务端，recv 不会被立即打断，
+/// 需要等对端发数据或断开才会返回。
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_server_recv(client_id: u64, timeout_ms: u32) -> *mut c_char {
-    let data = recv_with_timeout(timeout_ms, || {
-        let mut guard = match SERVER.lock() {
+    let conn = {
+        let guard = match SERVER.lock() {
             Ok(g) => g,
-            Err(_) => return PollResult::Gone,
+            Err(_) => return std::ptr::null_mut(),
         };
 
-        let state = match guard.as_mut() {
+        let state = match guard.as_ref() {
             Some(s) => s,
-            None => return PollResult::Gone,
+            None => return std::ptr::null_mut(),
         };
 
-        let conn = match state.clients.get_mut(&client_id) {
-            Some(c) => c,
-            None => return PollResult::Gone,
-        };
+        match state.clients.get(&client_id) {
+            Some(c) => c.clone(),
+            None => return std::ptr::null_mut(),
+        }
+    };
 
-        poll_frame(conn)
-    });
+    let mut state = match conn.reader.lock() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
 
-    match data {
+    match recv_frame(&mut state, timeout_ms) {
         Some(data) => {
             let s = String::from_utf8_lossy(&data).into_owned();
             to_c_string(&s)

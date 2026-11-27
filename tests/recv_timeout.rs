@@ -3,6 +3,7 @@ use ipc_bridge::{
     ipc_server_client_count, ipc_server_recv, ipc_server_send, ipc_server_start, ipc_server_stop,
 };
 use std::ffi::{CStr, CString};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn c(s: &str) -> CString {
@@ -70,11 +71,44 @@ fn recv_timeout_behaviour() {
     );
     sender.join().unwrap();
 
-    // 5. 无效 handle 不应卡住
+    // 5. 阻塞 recv 期间，其它线程还能往同一个连接 send
+    let (tx, rx) = mpsc::channel();
+    let recv_thread = std::thread::spawn(move || {
+        let _ = tx.send(take(ipc_server_recv(1, 0)));
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    let push = c("push");
+    assert_eq!(ipc_server_send(1, push.as_ptr()), 0);
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "send 被阻塞中的 recv 卡住了"
+    );
+    assert_eq!(take(ipc_client_recv(handle, 2000)).as_deref(), Some("push"));
+
+    let bye = c("bye");
+    assert_eq!(ipc_client_send(handle, bye.as_ptr()), 0);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap().as_deref(),
+        Some("bye")
+    );
+    recv_thread.join().unwrap();
+
+    // 6. 对端关闭后，阻塞 recv 应立即返回 null，而不是一直卡着
+    assert_eq!(ipc_client_close(handle), 0);
+    let start = Instant::now();
+    assert!(take(ipc_server_recv(1, 0)).is_none());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "对端关闭后阻塞 recv 没有返回: {:?}",
+        start.elapsed()
+    );
+
+    // 7. 无效 handle 不应卡住
     let start = Instant::now();
     assert!(take(ipc_client_recv(999_999, 0)).is_none());
+    assert!(take(ipc_server_recv(999_999, 0)).is_none());
     assert!(start.elapsed() < Duration::from_millis(100));
 
-    assert_eq!(ipc_client_close(handle), 0);
     assert_eq!(ipc_server_stop(), 0);
 }
