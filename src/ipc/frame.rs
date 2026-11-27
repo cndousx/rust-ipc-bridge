@@ -21,6 +21,25 @@ pub fn write_frame(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// 阻塞读出一个完整帧。
+///
+/// 只用于连接握手：此时读线程还没启动，不会有别人竞争读取。
+pub fn read_frame_blocking(stream: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+
+    let len = u32::from_le_bytes(len_buf) as usize;
+
+    // 和 try_pop_frame 使用同一个上限
+    if len > 16 * 1024 * 1024 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "帧长度超过上限"));
+    }
+
+    let mut data = vec![0u8; len];
+    stream.read_exact(&mut data)?;
+    Ok(data)
+}
+
 /// 从 recv_buf 里尝试拆出一帧。
 ///
 /// 数据不够时返回 None，不消费缓冲区。

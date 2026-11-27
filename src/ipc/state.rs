@@ -104,6 +104,10 @@ impl ConnShared {
 
 /// 一个连接：写句柄 + 读线程 + 帧队列
 pub struct ClientConn {
+    /// 服务端为这条连接分配的 id。
+    ///
+    /// 客户端侧由连接握手中的第一帧得到；服务端侧就是自己分配的 id。
+    pub server_id: u64,
     pub writer: Mutex<Stream>,
     pub shared: Arc<ConnShared>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
@@ -112,7 +116,7 @@ pub struct ClientConn {
 
 impl ClientConn {
     /// 基于已建立的连接启动读线程，并拆出写句柄。
-    pub fn new(id: u64, stream: Stream) -> io::Result<Self> {
+    pub fn new(id: u64, server_id: u64, stream: Stream) -> io::Result<Self> {
         // 读线程需要真正的阻塞读
         stream.set_nonblocking(false)?;
 
@@ -122,6 +126,7 @@ impl ClientConn {
         let thread = crate::ipc::frame::spawn_reader(id, stream, shared.clone())?;
 
         Ok(Self {
+            server_id,
             writer: Mutex::new(writer),
             shared,
             reader_thread: Mutex::new(Some(thread)),

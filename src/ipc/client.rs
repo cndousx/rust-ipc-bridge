@@ -1,4 +1,4 @@
-use crate::ipc::frame::{recv_frame, send_frame};
+use crate::ipc::frame::{read_frame_blocking, recv_frame, send_frame};
 use crate::ipc::ns::make_name;
 use crate::ipc::state::{CLIENT_NEXT_ID, CLIENTS, ClientConn};
 use crate::util::{from_c_str, to_c_string};
@@ -20,13 +20,27 @@ pub extern "C" fn ipc_client_connect(name: *const c_char) -> u64 {
         Err(_) => return 0,
     };
 
-    let stream = match Stream::connect(socket_name) {
+    let mut stream = match Stream::connect(socket_name) {
         Ok(s) => s,
         Err(_) => return 0,
     };
 
+    if stream.set_nonblocking(false).is_err() {
+        return 0;
+    }
+
+    // 握手：服务端在 accept 后会先发一帧 8 字节的 id。
+    // 这里同步读掉，之后的读线程就不会把它当成普通消息。
+    let server_id = match read_frame_blocking(&mut stream) {
+        Ok(buf) if buf.len() == 8 => {
+            let bytes: [u8; 8] = buf.as_slice().try_into().unwrap();
+            u64::from_le_bytes(bytes)
+        }
+        _ => return 0,
+    };
+
     let id = CLIENT_NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let conn = match ClientConn::new(id, stream) {
+    let conn = match ClientConn::new(id, server_id, stream) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[ipc_lib] 启动读线程失败: {e}");
@@ -92,6 +106,20 @@ pub extern "C" fn ipc_client_recv(handle: u64, timeout_ms: u32) -> *mut c_char {
         }
         None => std::ptr::null_mut(),
     }
+}
+
+/// 获取该连接在服务端分配的 id
+///
+/// 返回：
+/// - 大于 0：服务端为这条连接分配的 id
+/// - 0：handle 无效或连接已 close
+#[unsafe(no_mangle)]
+pub extern "C" fn ipc_client_server_id(handle: u64) -> u64 {
+    CLIENTS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&handle).map(|conn| conn.server_id))
+        .unwrap_or(0)
 }
 
 /// 关闭客户端连接

@@ -47,7 +47,7 @@ pub extern "C" fn ipc_server_start(name: *const c_char) -> c_int {
             match listener.accept() {
                 Ok(stream) => {
                     let id = SERVER_NEXT_ID.fetch_add(1, Ordering::SeqCst);
-                    let conn = match ClientConn::new(id, stream) {
+                    let conn = match ClientConn::new(id, id, stream) {
                         Ok(c) => c,
                         Err(e) => {
                             eprintln!("[ipc_lib] 启动读线程失败: {e}");
@@ -55,6 +55,14 @@ pub extern "C" fn ipc_server_start(name: *const c_char) -> c_int {
                         }
                     };
                     let conn = Arc::new(conn);
+
+                    // 握手：连接建立后的第一帧是服务端分配的 id。
+                    // 必须在注册进 clients 之前发出去，保证后续 server_send
+                    // 的业务消息不会插到握手帧前面。
+                    if send_frame(&conn, &id.to_le_bytes()) != 0 {
+                        eprintln!("[ipc_lib] 发送握手 id 失败, id={}", id);
+                        continue;
+                    }
 
                     let mut guard = match SERVER.lock() {
                         Ok(g) => g,

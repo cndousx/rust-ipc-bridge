@@ -19,6 +19,23 @@ ipc_free_client_id_list(ids, count);
 - 没有存活客户端、服务端未启动或参数为 `NULL` 时返回 `NULL`，同时 `count` 置 0。
 - 返回的数组由库分配，必须用 `ipc_free_client_id_list` 释放（不是 `ipc_free_string`）。
 
+## 获取服务端分配的客户端 id
+
+连接建立时，服务端会先发一帧 8 字节（`u64` 小端）的握手帧，内容是服务端为这条连接分配的 id。
+`ipc_client_connect` 会在启动读线程前同步消费掉这一帧，所以它不会出现在 `ipc_client_recv` 的结果里。
+
+```c
+uint64_t handle = ipc_client_connect(name);
+if (handle != 0) {
+    uint64_t server_id = ipc_client_server_id(handle);
+    // server_id > 0；handle 无效或已 close 时返回 0
+}
+```
+
+- 服务端 id 从 1 开始递增，用于 `ipc_server_send` / `ipc_server_recv` / `ipc_alive_client_ids`。
+- 返回的 handle 仍是客户端本地句柄，`ipc_client_send` / `ipc_client_recv` / `ipc_client_close` 继续用它。
+- 握手帧由服务端在把连接注册进客户端表之前发出，因此业务消息不会插到它前面。
+
 ## 接收超时
 
 `ipc_server_recv(client_id, timeout_ms)` / `ipc_client_recv(handle, timeout_ms)` ：
@@ -173,6 +190,9 @@ Unix 没有公开的 fd 可以 `shutdown`，所以用一个很长的读超时来
 | ---- | ------------- | -------------- |
 | 含义 | 长度 (u32LE)  | payload 正文   |
 | 示例 | `0B 00 00 00` | `Hello\nWorld` |
+
+> 连接建立后的第一帧由服务端主动发送，payload 是 8 字节的服务端 id（握手帧），仅用于
+> `ipc_client_server_id`；客户端 `connect` 会在启动读线程前把它消费掉。
 
 2. 发送 / 接收流程
 

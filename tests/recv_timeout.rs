@@ -1,7 +1,7 @@
 use ipc_bridge::{
     ipc_alive_client_ids, ipc_client_close, ipc_client_connect, ipc_client_recv, ipc_client_send,
-    ipc_free_client_id_list, ipc_free_string, ipc_server_client_count, ipc_server_recv,
-    ipc_server_send, ipc_server_start, ipc_server_stop,
+    ipc_client_server_id, ipc_free_client_id_list, ipc_free_string, ipc_server_client_count,
+    ipc_server_recv, ipc_server_send, ipc_server_start, ipc_server_stop,
 };
 use std::ffi::{CStr, CString};
 use std::sync::mpsc;
@@ -51,6 +51,12 @@ fn recv_timeout_behaviour() {
 
     let handle = ipc_client_connect(name.as_ptr());
     assert_ne!(handle, 0);
+    // connect 内部已经消费掉握手帧，客户端能直接查到服务端分配的 id
+    assert_eq!(
+        ipc_client_server_id(handle),
+        1,
+        "connect 后应能拿到服务端分配的 id"
+    );
     wait_for_client_count(1);
     assert_eq!(alive_ids(), vec![1], "新连接应出现在存活列表");
 
@@ -137,6 +143,11 @@ fn recv_timeout_behaviour() {
 
     let start = Instant::now();
     assert_eq!(ipc_client_close(handle), 0);
+    assert_eq!(
+        ipc_client_server_id(handle),
+        0,
+        "close 后不应再查到服务端 id"
+    );
     let close_elapsed = start.elapsed();
 
     let (got, waited) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -171,11 +182,17 @@ fn recv_timeout_behaviour() {
     let start = Instant::now();
     assert!(take(ipc_client_recv(999_999, 0)).is_none());
     assert!(take(ipc_server_recv(999_999, 0)).is_none());
+    assert_eq!(ipc_client_server_id(999_999), 0);
     assert!(start.elapsed() < Duration::from_millis(100));
 
     // 10. stop 时也要唤醒阻塞中的 recv
     let handle2 = ipc_client_connect(name.as_ptr());
     assert_ne!(handle2, 0);
+    assert_eq!(
+        ipc_client_server_id(handle2),
+        2,
+        "第二个连接应拿到服务端分配的 id 2"
+    );
     wait_for_client_count(2); // 上一个连接还留在表里，所以是 2
 
     let (tx, rx) = mpsc::channel();
