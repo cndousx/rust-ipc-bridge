@@ -34,7 +34,7 @@ def load_lib():
         lib.ipc_server_send.argtypes = [ctypes.c_uint64, ctypes.c_char_p]
         lib.ipc_server_send.restype = ctypes.c_int
 
-        lib.ipc_server_recv.argtypes = [ctypes.c_uint64]
+        lib.ipc_server_recv.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
         lib.ipc_server_recv.restype = ctypes.c_void_p
 
         lib.ipc_server_client_count.argtypes = []
@@ -50,7 +50,7 @@ def load_lib():
         lib.ipc_client_send.argtypes = [ctypes.c_uint64, ctypes.c_char_p]
         lib.ipc_client_send.restype = ctypes.c_int
 
-        lib.ipc_client_recv.argtypes = [ctypes.c_uint64]
+        lib.ipc_client_recv.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
         lib.ipc_client_recv.restype = ctypes.c_void_p
 
         lib.ipc_client_close.argtypes = [ctypes.c_uint64]

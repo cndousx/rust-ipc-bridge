@@ -33,7 +33,8 @@ def server(stop_event):
             # 注意：当前 DLL 实现里客户端 ID 是自增的，这里仅作演示
             if count > 0:
                 for client_id in range(1, int(count) + 5):  # 多试几个 ID
-                    ptr = lib.ipc_server_recv(client_id)
+                    # 第二个参数是超时（毫秒）：0 = 一直阻塞，>0 = 最多等待这么久
+                    ptr = lib.ipc_server_recv(client_id, 10)
                     if ptr:
                         msg = ctypes.cast(ptr, ctypes.c_char_p).value
                         if msg:

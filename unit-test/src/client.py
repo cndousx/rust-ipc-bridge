@@ -38,8 +38,8 @@ def client():
                 print(f"[Python Client] 发送失败，错误码: {ret}")
                 break
 
-            # 非阻塞读取
-            ptr = lib.ipc_client_recv(handle)
+            # 阻塞等待回复，最多 3 秒
+            ptr = lib.ipc_client_recv(handle, 3000)
             if ptr:
                 response = ctypes.cast(ptr, ctypes.c_char_p).value
                 if response:

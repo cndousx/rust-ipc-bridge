@@ -1,9 +1,8 @@
-use crate::ipc::frame::{try_pop_frame, write_frame};
+use crate::ipc::frame::{PollResult, poll_frame, recv_with_timeout, write_frame};
 use crate::ipc::ns::make_name;
-use crate::ipc::state::{CLIENTS, ClientConn, CLIENT_NEXT_ID};
+use crate::ipc::state::{CLIENT_NEXT_ID, CLIENTS, ClientConn};
 use crate::util::{from_c_str, to_c_string};
 use interprocess::local_socket::{Stream, prelude::*};
-use std::io::{ErrorKind, Read};
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::Ordering;
 
@@ -69,33 +68,31 @@ pub extern "C" fn ipc_client_send(handle: u64, data: *const c_char) -> c_int {
     }
 }
 
-/// 非阻塞接收一帧
+/// 接收一帧
 ///
+/// - `timeout_ms == 0`：阻塞读取，直到收到一帧
+/// - `timeout_ms > 0`：最多等待 `timeout_ms` 毫秒，期间收到完整一帧则立即返回
+///
+/// 返回：
 /// - 非 null：完整消息，需 ipc_free_string 释放
-/// - null：半包 / 暂无数据 / handle 无效 / 出错
+/// - null：等待超时 / 半包且超时 / handle 无效 / 出错
 #[unsafe(no_mangle)]
-pub extern "C" fn ipc_client_recv(handle: u64) -> *mut c_char {
-    let mut map = match CLIENTS.lock() {
-        Ok(m) => m,
-        Err(_) => return std::ptr::null_mut(),
-    };
+pub extern "C" fn ipc_client_recv(handle: u64, timeout_ms: u32) -> *mut c_char {
+    let data = recv_with_timeout(timeout_ms, || {
+        let mut map = match CLIENTS.lock() {
+            Ok(m) => m,
+            Err(_) => return PollResult::Gone,
+        };
 
-    let conn = match map.get_mut(&handle) {
-        Some(c) => c,
-        None => return std::ptr::null_mut(),
-    };
+        let conn = match map.get_mut(&handle) {
+            Some(c) => c,
+            None => return PollResult::Gone,
+        };
 
-    let mut tmp = [0u8; 4096];
-    loop {
-        match conn.stream.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => conn.recv_buf.extend_from_slice(&tmp[..n]),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(_) => return std::ptr::null_mut(),
-        }
-    }
+        poll_frame(conn)
+    });
 
-    match try_pop_frame(&mut conn.recv_buf) {
+    match data {
         Some(data) => {
             let s = String::from_utf8_lossy(&data).into_owned();
             to_c_string(&s)

@@ -6,6 +6,14 @@
 
 2. 测试脚本里使用的是相对路径，要`cd`到`python`文件夹执行测试脚本:`uv run same_process.py`
 
+## 接收超时
+
+`ipc_server_recv(client_id, timeout_ms)` / `ipc_client_recv(handle, timeout_ms)` ：
+
+- `timeout_ms == 0`：阻塞读取，直到收到完整一帧
+- `timeout_ms > 0`：最多等待 `timeout_ms` 毫秒；等待期间收到完整一帧就立刻返回
+
+返回指针非 `null` 表示收到完整消息（用 `ipc_free_string` 释放）；返回 `null` 表示等待超时、暂无完整帧、句柄无效或出错。
 
 ## 长度前缀协议示意
 
