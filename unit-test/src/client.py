@@ -22,6 +22,17 @@ def client():
         f"[Python Client] 连接成功，handle = {handle}, "
         f"server_id = {lib.ipc_client_server_id(handle)}\n")
 
+    # 测试重复连接
+    # handle = lib.ipc_client_connect(SOCKET_NAME)
+
+    # if handle == 0:
+    #     print("[Python Client] 连接失败！请先启动 server.py")
+    #     sys.exit(1)
+
+    # print(
+    #     f"[Python Client] 连接成功，handle = {handle}, "
+    #     f"server_id = {lib.ipc_client_server_id(handle)}\n")
+
     messages = [
         "Hello from Python Client!",
         """

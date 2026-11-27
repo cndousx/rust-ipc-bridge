@@ -36,6 +36,15 @@ if (handle != 0) {
 - 返回的 handle 仍是客户端本地句柄，`ipc_client_send` / `ipc_client_recv` / `ipc_client_close` 继续用它。
 - 握手帧由服务端在把连接注册进客户端表之前发出，因此业务消息不会插到它前面。
 
+## 重复连接
+
+同一个进程内对同一个服务端名字重复调用 `ipc_client_connect`：
+
+- 之前的连接还没有 `ipc_client_close`：直接返回原 handle，不会在服务端新建 id；
+- 之前的连接已经 `ipc_client_close`，或已被对端关闭：清理旧句柄并重新建立连接，服务端分配新的 id。
+
+并发的同名 `connect` 会被串行化，最终也只会保留一条连接。
+
 ## 接收超时
 
 `ipc_server_recv(client_id, timeout_ms)` / `ipc_client_recv(handle, timeout_ms)` ：

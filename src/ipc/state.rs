@@ -108,6 +108,9 @@ pub struct ClientConn {
     ///
     /// 客户端侧由连接握手中的第一帧得到；服务端侧就是自己分配的 id。
     pub server_id: u64,
+    /// 客户端连接时使用的服务端名字（服务端侧为空）。
+    /// 用于同一进程内按名字复用连接，避免重复 connect 建出多条连接。
+    pub name: String,
     pub writer: Mutex<Stream>,
     pub shared: Arc<ConnShared>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
@@ -116,7 +119,7 @@ pub struct ClientConn {
 
 impl ClientConn {
     /// 基于已建立的连接启动读线程，并拆出写句柄。
-    pub fn new(id: u64, server_id: u64, stream: Stream) -> io::Result<Self> {
+    pub fn new(id: u64, server_id: u64, name: String, stream: Stream) -> io::Result<Self> {
         // 读线程需要真正的阻塞读
         stream.set_nonblocking(false)?;
 
@@ -127,6 +130,7 @@ impl ClientConn {
 
         Ok(Self {
             server_id,
+            name,
             writer: Mutex::new(writer),
             shared,
             reader_thread: Mutex::new(Some(thread)),
@@ -186,3 +190,6 @@ pub struct ServerState {
 pub static SERVER: Lazy<Mutex<Option<ServerState>>> = Lazy::new(|| Mutex::new(None));
 pub static CLIENTS: Lazy<Mutex<HashMap<u64, Arc<ClientConn>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 串行化客户端的 connect（查重 + 建立 + 注册），避免同名并发 connect 各建一条连接。
+pub static CLIENT_CONNECT_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));

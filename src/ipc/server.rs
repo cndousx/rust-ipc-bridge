@@ -47,7 +47,7 @@ pub extern "C" fn ipc_server_start(name: *const c_char) -> c_int {
             match listener.accept() {
                 Ok(stream) => {
                     let id = SERVER_NEXT_ID.fetch_add(1, Ordering::SeqCst);
-                    let conn = match ClientConn::new(id, id, stream) {
+                    let conn = match ClientConn::new(id, id, String::new(), stream) {
                         Ok(c) => c,
                         Err(e) => {
                             eprintln!("[ipc_lib] 启动读线程失败: {e}");

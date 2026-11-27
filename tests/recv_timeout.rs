@@ -60,6 +60,16 @@ fn recv_timeout_behaviour() {
     wait_for_client_count(1);
     assert_eq!(alive_ids(), vec![1], "新连接应出现在存活列表");
 
+    // 1.1 未 close 时重复 connect 应复用已有连接，服务端不应新增 id
+    let handle_again = ipc_client_connect(name.as_ptr());
+    assert_eq!(handle_again, handle, "未 close 时应返回已连接的 handle");
+    assert_eq!(ipc_client_server_id(handle_again), 1);
+    assert_eq!(
+        ipc_server_client_count(),
+        1,
+        "重复 connect 不应在服务端新建连接"
+    );
+
     // 1. 超时：没有数据时应在 ~200ms 后返回 null
     let start = Instant::now();
     let got = take(ipc_server_recv(1, 200));
