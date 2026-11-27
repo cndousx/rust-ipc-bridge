@@ -1,2 +1,5 @@
 [target.'cfg(target_env = "msvc")']
 rustflags = ["-A", "linker_messages"] # 禁用 msvc linker_messages
+
+[registry]
+global-min-publish-age = "7 days"
