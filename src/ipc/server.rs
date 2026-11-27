@@ -1,4 +1,4 @@
-use crate::ipc::frame::{recv_frame, write_frame};
+use crate::ipc::frame::{recv_frame, send_frame};
 use crate::ipc::ns::make_name;
 use crate::ipc::state::{ClientConn, SERVER, SERVER_NEXT_ID, SERVER_RUNNING, ServerState};
 use crate::util::{from_c_str, to_c_string};
@@ -46,25 +46,24 @@ pub extern "C" fn ipc_server_start(name: *const c_char) -> c_int {
         while SERVER_RUNNING.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok(stream) => {
-                    if let Err(e) = stream.set_nonblocking(true) {
-                        eprintln!("[ipc_lib] set_nonblocking 失败: {e}");
-                        continue;
-                    }
-
-                    let conn = match ClientConn::new(stream) {
+                    let id = SERVER_NEXT_ID.fetch_add(1, Ordering::SeqCst);
+                    let conn = match ClientConn::new(id, stream) {
                         Ok(c) => c,
                         Err(e) => {
-                            eprintln!("[ipc_lib] 拆分读写句柄失败: {e}");
+                            eprintln!("[ipc_lib] 启动读线程失败: {e}");
                             continue;
                         }
                     };
+                    let conn = Arc::new(conn);
 
-                    let id = SERVER_NEXT_ID.fetch_add(1, Ordering::SeqCst);
-                    if let Ok(mut guard) = SERVER.lock() {
-                        if let Some(state) = guard.as_mut() {
-                            state.clients.insert(id, Arc::new(conn));
-                            println!("[ipc_lib] 新客户端连接, id={}", id);
-                        }
+                    let mut guard = match SERVER.lock() {
+                        Ok(g) => g,
+                        Err(_) => continue,
+                    };
+                    if let Some(state) = guard.as_mut() {
+                        // 连接在这之后才可能被丢弃（锁已释放），不会带着锁 join 读线程
+                        state.clients.insert(id, conn);
+                        println!("[ipc_lib] 新客户端连接, id={}", id);
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -103,9 +102,14 @@ pub extern "C" fn ipc_server_stop() -> c_int {
     };
 
     if let Some(mut state) = taken {
-        state.clients.clear();
         if let Some(handle) = state.listener_thread.take() {
             let _ = handle.join();
+        }
+
+        // 主动关闭每个连接（唤醒 recv、打断读线程）
+        let clients = std::mem::take(&mut state.clients);
+        for (_, conn) in clients {
+            conn.shutdown();
         }
     }
 
@@ -137,28 +141,17 @@ pub extern "C" fn ipc_server_send(client_id: u64, data: *const c_char) -> c_int 
         }
     };
 
-    let mut stream = match conn.writer.lock() {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
-
-    match write_frame(&mut *stream, msg.as_bytes()) {
-        Ok(_) => 0,
-        Err(_) => -1,
-    }
+    send_frame(&conn, msg.as_bytes())
 }
 
 /// 接收指定客户端的一帧
 ///
-/// - `timeout_ms == 0`：阻塞读取，直到收到一帧（系统级阻塞，不占 CPU）
+/// - `timeout_ms == 0`：阻塞等待，直到收到一帧或连接关闭（系统级等待，不占 CPU）
 /// - `timeout_ms > 0`：最多等待 `timeout_ms` 毫秒，期间收到完整一帧则立即返回
 ///
 /// 返回：
 /// - 非 null：完整消息，需 ipc_free_string 释放
 /// - null：等待超时 / 对端关闭 / 客户端不存在 / 出错
-///
-/// 注意：阻塞期间如果其它线程 stop 了服务端，recv 不会被立即打断，
-/// 需要等对端发数据或断开才会返回。
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_server_recv(client_id: u64, timeout_ms: u32) -> *mut c_char {
     let conn = {
@@ -178,12 +171,7 @@ pub extern "C" fn ipc_server_recv(client_id: u64, timeout_ms: u32) -> *mut c_cha
         }
     };
 
-    let mut state = match conn.reader.lock() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    match recv_frame(&mut state, timeout_ms) {
+    match recv_frame(&conn.shared, timeout_ms) {
         Some(data) => {
             let s = String::from_utf8_lossy(&data).into_owned();
             to_c_string(&s)

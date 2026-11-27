@@ -1,9 +1,10 @@
-use crate::ipc::frame::{recv_frame, write_frame};
+use crate::ipc::frame::{recv_frame, send_frame};
 use crate::ipc::ns::make_name;
 use crate::ipc::state::{CLIENT_NEXT_ID, CLIENTS, ClientConn};
 use crate::util::{from_c_str, to_c_string};
 use interprocess::local_socket::{Stream, prelude::*};
 use std::os::raw::{c_char, c_int};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// 连接服务端，返回 handle（>0 成功，0 失败）
@@ -24,22 +25,17 @@ pub extern "C" fn ipc_client_connect(name: *const c_char) -> u64 {
         Err(_) => return 0,
     };
 
-    if let Err(e) = stream.set_nonblocking(true) {
-        eprintln!("[ipc_lib] client set_nonblocking 失败: {e}");
-        return 0;
-    }
-
-    let conn = match ClientConn::new(stream) {
+    let id = CLIENT_NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    let conn = match ClientConn::new(id, stream) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[ipc_lib] client 拆分读写句柄失败: {e}");
+            eprintln!("[ipc_lib] 启动读线程失败: {e}");
             return 0;
         }
     };
 
-    let id = CLIENT_NEXT_ID.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut map) = CLIENTS.lock() {
-        map.insert(id, std::sync::Arc::new(conn));
+        map.insert(id, Arc::new(conn));
         id
     } else {
         0
@@ -65,28 +61,17 @@ pub extern "C" fn ipc_client_send(handle: u64, data: *const c_char) -> c_int {
         }
     };
 
-    let mut stream = match conn.writer.lock() {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
-
-    match write_frame(&mut *stream, msg.as_bytes()) {
-        Ok(_) => 0,
-        Err(_) => -1,
-    }
+    send_frame(&conn, msg.as_bytes())
 }
 
 /// 接收一帧
 ///
-/// - `timeout_ms == 0`：阻塞读取，直到收到一帧（系统级阻塞，不占 CPU）
+/// - `timeout_ms == 0`：阻塞等待，直到收到一帧或连接关闭（系统级等待，不占 CPU）
 /// - `timeout_ms > 0`：最多等待 `timeout_ms` 毫秒，期间收到完整一帧则立即返回
 ///
 /// 返回：
 /// - 非 null：完整消息，需 ipc_free_string 释放
 /// - null：等待超时 / 对端关闭 / handle 无效 / 出错
-///
-/// 注意：阻塞期间如果在其它线程 close 了这个 handle，recv 不会被立即打断，
-/// 需要等对端发数据或断开才会返回。
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_client_recv(handle: u64, timeout_ms: u32) -> *mut c_char {
     let conn = {
@@ -100,12 +85,7 @@ pub extern "C" fn ipc_client_recv(handle: u64, timeout_ms: u32) -> *mut c_char {
         }
     };
 
-    let mut state = match conn.reader.lock() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    match recv_frame(&mut state, timeout_ms) {
+    match recv_frame(&conn.shared, timeout_ms) {
         Some(data) => {
             let s = String::from_utf8_lossy(&data).into_owned();
             to_c_string(&s)
@@ -117,10 +97,19 @@ pub extern "C" fn ipc_client_recv(handle: u64, timeout_ms: u32) -> *mut c_char {
 /// 关闭客户端连接
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_client_close(handle: u64) -> c_int {
-    let mut map = match CLIENTS.lock() {
-        Ok(m) => m,
-        Err(_) => return -1,
+    let conn = {
+        let mut map = match CLIENTS.lock() {
+            Ok(m) => m,
+            Err(_) => return -1,
+        };
+        map.remove(&handle)
     };
 
-    if map.remove(&handle).is_some() { 0 } else { -3 }
+    match conn {
+        Some(conn) => {
+            conn.shutdown();
+            0
+        }
+        None => -3,
+    }
 }

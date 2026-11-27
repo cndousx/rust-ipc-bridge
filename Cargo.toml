@@ -13,3 +13,6 @@ crate-type = ["cdylib", "rlib"]
 interprocess = "2.4"
 once_cell = "1.19"
 encoding_rs = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO"] }

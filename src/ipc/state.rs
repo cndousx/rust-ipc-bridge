@@ -1,45 +1,175 @@
+use crate::ipc::cancel::ReaderCancel;
 use interprocess::TryClone;
-use interprocess::local_socket::Stream;
+use interprocess::local_socket::{Stream, prelude::*};
 use once_cell::sync::Lazy;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 pub static SERVER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub static CLIENT_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub static SERVER_RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// 读端状态：读句柄 + 接收缓冲
-///
-/// 阻塞读取期间会一直持有这个锁，所以发送使用独立的写句柄，不会被卡住。
-pub struct ReaderState {
-    pub stream: Stream,
-    pub recv_buf: Vec<u8>,
+/// 队列里最多缓存多少帧 / 多少字节，超过后读线程暂停读取（形成背压）
+pub const MAX_PENDING_FRAMES: usize = 1024;
+pub const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+
+/// close/stop 时等读线程退出的最长时间
+const SHUTDOWN_WAIT_MS: u64 = 1000;
+
+/// 已收到、还没被取走的完整帧
+pub struct FrameQueue {
+    pub frames: VecDeque<Vec<u8>>,
+    pub bytes: usize,
+    /// 连接已结束（对端关闭 / 读错误 / 本地关闭）
+    pub closed: bool,
 }
 
-/// 一个连接
-///
-/// 读、写各用一个句柄：读可以切成阻塞模式，写仍可并发进行。
+/// 读线程和 recv 调用方共享的状态
+pub struct ConnShared {
+    pub queue: Mutex<FrameQueue>,
+    /// 有新帧 / 连接关闭时唤醒所有 recv
+    pub frame_cv: Condvar,
+    /// 队列腾出空位时唤醒读线程
+    pub space_cv: Condvar,
+    /// 打断阻塞读（平台相关）
+    pub cancel: ReaderCancel,
+    /// 和 `reader_done` 配合，保证取消 I/O 时句柄一定还活着
+    pub cancel_lock: Mutex<()>,
+    pub reader_done: AtomicBool,
+}
+
+impl ConnShared {
+    fn new(cancel: ReaderCancel) -> Self {
+        Self {
+            queue: Mutex::new(FrameQueue {
+                frames: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+            }),
+            frame_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+            cancel,
+            cancel_lock: Mutex::new(()),
+            reader_done: AtomicBool::new(false),
+        }
+    }
+
+    /// 标记连接结束并唤醒所有等待者（幂等）
+    pub fn close(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.closed = true;
+        }
+        self.frame_cv.notify_all();
+        self.space_cv.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.queue.lock().map(|q| q.closed).unwrap_or(true)
+    }
+
+    /// 读线程把拆好的帧放进队列；队列满了就在这里等消费者取走（背压）。
+    ///
+    /// 返回 false 表示连接已关闭，读线程应该退出。
+    pub fn push(&self, frames: Vec<Vec<u8>>) -> bool {
+        let mut q = match self.queue.lock() {
+            Ok(q) => q,
+            Err(_) => return false,
+        };
+
+        for frame in frames {
+            while !q.closed
+                && (q.frames.len() >= MAX_PENDING_FRAMES || q.bytes >= MAX_PENDING_BYTES)
+            {
+                q = match self.space_cv.wait(q) {
+                    Ok(q) => q,
+                    Err(_) => return false,
+                };
+            }
+            if q.closed {
+                return false;
+            }
+            q.bytes += frame.len();
+            q.frames.push_back(frame);
+        }
+        drop(q);
+
+        self.frame_cv.notify_all();
+        true
+    }
+}
+
+/// 一个连接：写句柄 + 读线程 + 帧队列
 pub struct ClientConn {
     pub writer: Mutex<Stream>,
-    pub reader: Mutex<ReaderState>,
+    pub shared: Arc<ConnShared>,
+    reader_thread: Mutex<Option<JoinHandle<()>>>,
+    shutdown_done: AtomicBool,
 }
 
 impl ClientConn {
-    /// 基于已建立的连接，拆出读写两个句柄。
-    ///
-    /// 调用前流应处于非阻塞模式。
-    pub fn new(stream: Stream) -> io::Result<Self> {
-        let reader_stream = stream.try_clone()?;
+    /// 基于已建立的连接启动读线程，并拆出写句柄。
+    pub fn new(id: u64, stream: Stream) -> io::Result<Self> {
+        // 读线程需要真正的阻塞读
+        stream.set_nonblocking(false)?;
+
+        let writer = stream.try_clone()?;
+        let cancel = ReaderCancel::new(&stream);
+        let shared = Arc::new(ConnShared::new(cancel));
+        let thread = crate::ipc::frame::spawn_reader(id, stream, shared.clone())?;
+
         Ok(Self {
-            writer: Mutex::new(stream),
-            reader: Mutex::new(ReaderState {
-                stream: reader_stream,
-                recv_buf: Vec::new(),
-            }),
+            writer: Mutex::new(writer),
+            shared,
+            reader_thread: Mutex::new(Some(thread)),
+            shutdown_done: AtomicBool::new(false),
         })
+    }
+
+    /// 关闭连接：唤醒所有 recv、打断阻塞读、回收读线程（幂等）
+    pub fn shutdown(&self) {
+        if self.shutdown_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        // 1. 让所有等待中的 recv 立即返回
+        self.shared.close();
+
+        // 2. 打断阻塞读并等读线程退出。
+        //    Windows 上 CancelIoEx 可能正好落在读线程“检查 closed”和“进入 read”之间，
+        //    那一次会打空，所以重试几次（Unix 上的 cancel 是空操作，这里等于等一个读超时）。
+        let mut waited = 0u64;
+        loop {
+            {
+                let _guard = self.shared.cancel_lock.lock();
+                if !self.shared.reader_done.load(Ordering::SeqCst) {
+                    self.shared.cancel.cancel();
+                }
+            }
+
+            if self.shared.reader_done.load(Ordering::SeqCst) || waited >= SHUTDOWN_WAIT_MS {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+            waited += 2;
+        }
+
+        if let Ok(mut guard) = self.reader_thread.lock()
+            && let Some(handle) = guard.take()
+            // 没能及时退出的线程就 detach，避免 close 永久卡住
+            && self.shared.reader_done.load(Ordering::SeqCst)
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ClientConn {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

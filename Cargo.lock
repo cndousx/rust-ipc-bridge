@@ -78,6 +78,7 @@ dependencies = [
  "encoding_rs",
  "interprocess",
  "once_cell",
+ "windows-sys",
 ]
 
 [[package]]

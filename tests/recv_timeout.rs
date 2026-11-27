@@ -19,6 +19,18 @@ fn take(ptr: *mut std::os::raw::c_char) -> Option<String> {
     Some(s)
 }
 
+fn wait_for_client_count(expected: u64) {
+    let start = Instant::now();
+    while ipc_server_client_count() < expected && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ipc_server_client_count() >= expected,
+        "客户端没有注册到服务端: {}",
+        ipc_server_client_count()
+    );
+}
+
 #[test]
 fn recv_timeout_behaviour() {
     let name = c(&format!("rust-ipc-recv-test-{}", std::process::id()));
@@ -26,12 +38,7 @@ fn recv_timeout_behaviour() {
 
     let handle = ipc_client_connect(name.as_ptr());
     assert_ne!(handle, 0);
-
-    let start = Instant::now();
-    while ipc_server_client_count() == 0 && start.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(ipc_server_client_count() > 0, "客户端没有注册到服务端");
+    wait_for_client_count(1);
 
     // 1. 超时：没有数据时应在 ~200ms 后返回 null
     let start = Instant::now();
@@ -94,21 +101,85 @@ fn recv_timeout_behaviour() {
     );
     recv_thread.join().unwrap();
 
-    // 6. 对端关闭后，阻塞 recv 应立即返回 null，而不是一直卡着
+    // 6. 连续发送多帧：顺序不能乱、不能丢
+    const BURST: usize = 200;
+    for i in 0..BURST {
+        let msg = c(&format!("msg-{i}"));
+        assert_eq!(ipc_client_send(handle, msg.as_ptr()), 0);
+    }
+    for i in 0..BURST {
+        let got = take(ipc_server_recv(1, 2000));
+        assert_eq!(got.as_deref(), Some(format!("msg-{i}").as_str()));
+    }
+
+    // 7. 客户端关闭时，正在阻塞的 recv 要立即被唤醒
+    let (tx, rx) = mpsc::channel();
+    let blocked = std::thread::spawn(move || {
+        let start = Instant::now();
+        let got = take(ipc_server_recv(1, 0));
+        let _ = tx.send((got, start.elapsed()));
+    });
+    std::thread::sleep(Duration::from_millis(150));
+
+    let start = Instant::now();
     assert_eq!(ipc_client_close(handle), 0);
+    let close_elapsed = start.elapsed();
+
+    let (got, waited) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(got.is_none(), "关闭后不该收到数据: {got:?}");
+    assert!(
+        waited < Duration::from_millis(500),
+        "close 没有唤醒阻塞的 recv: {waited:?}"
+    );
+    assert!(
+        close_elapsed < Duration::from_secs(2),
+        "close 本身太慢: {close_elapsed:?}"
+    );
+    blocked.join().unwrap();
+
+    // 8. 对端关闭后，阻塞 recv 立即返回 null
     let start = Instant::now();
     assert!(take(ipc_server_recv(1, 0)).is_none());
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_millis(300),
         "对端关闭后阻塞 recv 没有返回: {:?}",
         start.elapsed()
     );
 
-    // 7. 无效 handle 不应卡住
+    // 9. 无效 handle 不应卡住
     let start = Instant::now();
     assert!(take(ipc_client_recv(999_999, 0)).is_none());
     assert!(take(ipc_server_recv(999_999, 0)).is_none());
     assert!(start.elapsed() < Duration::from_millis(100));
 
+    // 10. stop 时也要唤醒阻塞中的 recv
+    let handle2 = ipc_client_connect(name.as_ptr());
+    assert_ne!(handle2, 0);
+    wait_for_client_count(2); // 上一个连接还留在表里，所以是 2
+
+    let (tx, rx) = mpsc::channel();
+    let blocked = std::thread::spawn(move || {
+        let start = Instant::now();
+        let got = take(ipc_server_recv(2, 0));
+        let _ = tx.send((got, start.elapsed()));
+    });
+    std::thread::sleep(Duration::from_millis(150));
+
+    let start = Instant::now();
     assert_eq!(ipc_server_stop(), 0);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "stop 太慢: {:?}",
+        start.elapsed()
+    );
+
+    let (got, waited) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(got.is_none());
+    assert!(
+        waited < Duration::from_millis(500),
+        "stop 没有唤醒阻塞的 recv: {waited:?}"
+    );
+    blocked.join().unwrap();
+
+    assert_eq!(ipc_client_close(handle2), 0);
 }
